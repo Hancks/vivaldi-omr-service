@@ -22,7 +22,8 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import pipeline, quality
@@ -33,7 +34,7 @@ MAX_PARALLEL = int(os.environ.get("OMR_MAX_PARALLEL", "2"))
 MAX_QUEUE = int(os.environ.get("OMR_MAX_QUEUE", "20"))
 RETENTION_S = int(os.environ.get("OMR_RETENTION_S", "3600"))
 SOURCE_URL = os.environ.get("SOURCE_URL", "")
-MAX_PAGES = 10
+MAX_PAGES = 3  # decisione 2026-11-30: per un esercizio bastano; contano anche le pagine dei PDF
 MAX_FILE_BYTES = 15 * 1024 * 1024
 INLINE_LIMIT = 1024 * 1024
 
@@ -60,6 +61,8 @@ JOBS: dict[str, Job] = {}
 _TASKS: set[asyncio.Task] = set()  # riferimenti forti: asyncio tiene solo riferimenti deboli ai task
 _sem: asyncio.Semaphore
 MAX_JOB_BYTES = 40 * 1024 * 1024  # tetto per lavoro: 20 lavori in coda restano < ~1 GB di immagini
+MAX_B64_CHARS = (MAX_FILE_BYTES + 2) // 3 * 4  # base64 di un file da 15 MB
+MAX_BODY_BYTES = MAX_JOB_BYTES * 4 // 3 + 1024 * 1024  # base64 di un lavoro da 40 MB + JSON
 
 
 def _auth(authorization: str = Header(default="")):
@@ -74,7 +77,7 @@ async def _run(job: Job):
     async with _sem:
         job.status, job.started = "processing", time.time()
         try:
-            xml, info = await asyncio.to_thread(pipeline.transcribe, job.images, job.auto_rotate)
+            xml, info = await asyncio.to_thread(pipeline.transcribe, job.images, job.auto_rotate, MAX_PAGES)
             q = quality.check(xml)
             job.musicxml = xml
             job.result = {
@@ -113,12 +116,27 @@ async def lifespan(_app):
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _body_limit(request: Request, call_next):
+    """Rifiuta un corpo troppo grande PRIMA di leggerlo (il limite dello schema scatta solo dopo averlo letto).
+    Il corpo senza Content-Length (chunked) è limitato da Caddy (request_body max_size)."""
+    cl = request.headers.get("content-length")
+    if cl is not None:
+        try:
+            too_big = int(cl) > MAX_BODY_BYTES
+        except ValueError:
+            return JSONResponse({"detail": {"code": "INVALID_INPUT", "message": "Content-Length non valido"}}, 400)
+        if too_big:
+            return JSONResponse({"detail": {"code": "TOO_LARGE", "message": "richiesta troppo grande"}}, 413)
+    return await call_next(request)
 
 
 class ImageIn(BaseModel):
     filename: str = Field(max_length=200)
-    data_b64: str
+    data_b64: str = Field(max_length=MAX_B64_CHARS)
 
 
 class Options(BaseModel):
@@ -159,6 +177,12 @@ async def create_job(body: JobIn, response: Response):
         imgs.append((im.filename, data))
     if sum(len(d) for _, d in imgs) > MAX_JOB_BYTES:
         raise HTTPException(413, {"code": "TOO_LARGE", "message": "il lavoro supera 40 MB in totale"})
+    try:
+        pages = sum([await asyncio.to_thread(pipeline.count_pages, d, fn) for fn, d in imgs])
+    except pipeline.OMRError as e:
+        raise HTTPException(400, {"code": e.code, "message": str(e)})
+    if pages > MAX_PAGES:
+        raise HTTPException(413, {"code": "TOO_MANY_PAGES", "message": f"{pages} pagine: massimo {MAX_PAGES} per lavoro"})
     job = Job(id="omr_" + secrets.token_urlsafe(12), images=imgs, auto_rotate=body.options.autoRotate)
     JOBS[job.id] = job
     task = asyncio.create_task(_run(job))

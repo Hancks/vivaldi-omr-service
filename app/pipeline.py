@@ -16,6 +16,7 @@ import multiprocessing as mp
 import os
 import tempfile
 import threading
+import warnings
 import xml.etree.ElementTree as ET  # solo per serializzare
 
 from defusedxml.ElementTree import fromstring as safe_fromstring
@@ -24,6 +25,12 @@ from PIL import Image, ImageOps
 PAGE_TIMEOUT_S = int(os.environ.get("OMR_PAGE_TIMEOUT_S", "180"))
 WORKERS = int(os.environ.get("OMR_MAX_PARALLEL", "2"))
 TASKS_PER_WORKER = int(os.environ.get("OMR_TASKS_PER_WORKER", "50"))
+MAX_PAGE_PIXELS = int(os.environ.get("OMR_MAX_PAGE_PIXELS", str(40_000_000)))  # ~ A4 a 600 dpi; una foto da 48 MP va ridotta
+PDF_DPI = 300
+
+# Pillow: oltre il tetto niente avvisi, errore (difesa contro le «bombe di decompressione»)
+Image.MAX_IMAGE_PIXELS = MAX_PAGE_PIXELS
+warnings.simplefilter("error", Image.DecompressionBombWarning)
 
 _weights_ok = False  # per processo di lavoro
 _pool: cf.ProcessPoolExecutor | None = None
@@ -61,12 +68,54 @@ def _get_pool() -> cf.ProcessPoolExecutor:
         return _pool
 
 
-def _reset_pool() -> None:
+def _reset_pool(only: cf.ProcessPoolExecutor | None = None) -> None:
+    """Butta via il pool UCCIDENDO i processi (un homr bloccato non termina da solo con shutdown).
+
+    `only`: resetta solo se il pool corrente è ancora quello (evita doppi reset quando più lavori lo trovano rotto)."""
     global _pool
     with _pool_lock:
-        if _pool is not None:
-            _pool.shutdown(wait=False, cancel_futures=True)
+        pool = _pool
+        if pool is None or (only is not None and pool is not only):
+            return
         _pool = None
+    procs = list((getattr(pool, "_processes", None) or {}).values())
+    for p in procs:
+        try:
+            p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    pool.shutdown(wait=False, cancel_futures=True)
+    for p in procs:
+        p.join(timeout=5)
+
+
+def run_in_pool(fn, arg):
+    """Esegue fn(arg) in un processo di lavoro.
+
+    - Oltre PAGE_TIMEOUT_S → il pool viene resettato (processi uccisi) e il lavoro fallisce con TIMEOUT.
+    - Se il pool viene buttato via per colpa di un ALTRO lavoro (o un processo muore), si riprova UNA volta
+      su un pool nuovo: i lavori «innocenti» non falliscono. Due crolli di fila → OMR_FAILED.
+    """
+    for attempt in (1, 2):
+        pool = _get_pool()
+        try:
+            fut = pool.submit(fn, arg)
+        except RuntimeError:  # pool appena chiuso da un altro lavoro
+            if attempt == 2:
+                raise OMRError("OMR_FAILED", "processo di lavoro non disponibile") from None
+            continue
+        try:
+            return fut.result(timeout=PAGE_TIMEOUT_S)
+        except cf.TimeoutError as e:
+            _reset_pool(only=pool)
+            raise OMRError("TIMEOUT", f"homr oltre {PAGE_TIMEOUT_S}s") from e
+        except (cf.process.BrokenProcessPool, cf.CancelledError) as e:
+            _reset_pool(only=pool)
+            if attempt == 2:
+                raise OMRError("OMR_FAILED", "processo di lavoro interrotto") from e
+        except RuntimeError as e:
+            raise OMRError("OMR_FAILED", str(e)) from e
+    raise OMRError("OMR_FAILED", "processo di lavoro interrotto")
 
 
 class OMRError(Exception):
@@ -75,32 +124,75 @@ class OMRError(Exception):
         self.code = code
 
 
-def _decode(data: bytes, filename: str) -> list[Image.Image]:
-    if filename.lower().endswith(".pdf") or data[:4] == b"%PDF":
-        import pypdfium2 as pdfium  # dipendenza di homr
-        pdf = pdfium.PdfDocument(data)
-        return [pdf[i].render(scale=300 / 72).to_pil().convert("RGB") for i in range(len(pdf))]
+def _is_pdf(data: bytes, filename: str) -> bool:
+    return filename.lower().endswith(".pdf") or data[:4] == b"%PDF"
+
+
+def count_pages(data: bytes, filename: str) -> int:
+    """Pagine che un file produrrà (un PDF conta le sue pagine). Non disegna nulla."""
+    if not _is_pdf(data, filename):
+        return 1
+    import pypdfium2 as pdfium  # dipendenza di homr
     try:
-        img = Image.open(io.BytesIO(data))
+        pdf = pdfium.PdfDocument(data)
+    except Exception as e:  # noqa: BLE001
+        raise OMRError("INVALID_INPUT", f"PDF non leggibile: {filename}") from e
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
+def _open_image(data: bytes, filename: str) -> Image.Image:
+    try:
+        img = Image.open(io.BytesIO(data))  # legge solo l'intestazione: le dimensioni sono note prima di decodificare
+    except Image.DecompressionBombError as e:
+        raise OMRError("TOO_LARGE", f"{filename}: immagine troppo grande") from e
     except Exception as e:  # noqa: BLE001
         raise OMRError("INVALID_INPUT", f"immagine non leggibile: {filename}") from e
-    return [ImageOps.exif_transpose(img).convert("RGB")]
+    w, h = img.size
+    if w * h > MAX_PAGE_PIXELS:
+        raise OMRError("TOO_LARGE", f"{filename}: {w}×{h} pixel, oltre il massimo di {MAX_PAGE_PIXELS // 1_000_000} MP")
+    try:
+        return ImageOps.exif_transpose(img).convert("RGB")
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as e:
+        raise OMRError("TOO_LARGE", f"{filename}: immagine troppo grande") from e
+    except Exception as e:  # noqa: BLE001
+        raise OMRError("INVALID_INPUT", f"immagine non leggibile: {filename}") from e
+
+
+def _iter_pdf(data: bytes, filename: str):
+    import pypdfium2 as pdfium
+    try:
+        pdf = pdfium.PdfDocument(data)
+    except Exception as e:  # noqa: BLE001
+        raise OMRError("INVALID_INPUT", f"PDF non leggibile: {filename}") from e
+    try:
+        for i in range(len(pdf)):
+            page = pdf[i]
+            w_pt, h_pt = page.get_size()
+            scale = PDF_DPI / 72
+            if w_pt * h_pt * scale * scale > MAX_PAGE_PIXELS:  # pagina enorme: riduci la risoluzione, non la memoria del server
+                scale = (MAX_PAGE_PIXELS / (w_pt * h_pt)) ** 0.5 * 0.999
+            yield page.render(scale=scale).to_pil().convert("RGB")  # una pagina alla volta
+            page.close()
+    finally:
+        pdf.close()
+
+
+def iter_pages(images: list[tuple[str, bytes]]):
+    """Le pagine del lavoro, disegnate UNA ALLA VOLTA (mai tutte in memoria insieme)."""
+    for fn, data in images:
+        if _is_pdf(data, fn):
+            yield from _iter_pdf(data, fn)
+        else:
+            yield _open_image(data, fn)
 
 
 def _run_homr(img: Image.Image, workdir: str, name: str) -> str | None:
     path = os.path.join(workdir, f"{name}.png")
     img.save(path)
-    fut = _get_pool().submit(_homr_page, path)
-    try:
-        return fut.result(timeout=PAGE_TIMEOUT_S)
-    except cf.TimeoutError as e:
-        _reset_pool()  # il processo bloccato va buttato via, non solo abbandonato
-        raise OMRError("TIMEOUT", f"homr oltre {PAGE_TIMEOUT_S}s") from e
-    except cf.process.BrokenProcessPool as e:  # processo morto (es. memoria esaurita)
-        _reset_pool()
-        raise OMRError("OMR_FAILED", "processo di lavoro interrotto") from e
-    except RuntimeError as e:
-        raise OMRError("OMR_FAILED", str(e)) from e
+    return run_in_pool(_homr_page, path)
 
 
 def page_to_musicxml(img: Image.Image, workdir: str, idx: int) -> tuple[str, int]:
@@ -128,22 +220,25 @@ def _merge(xmls: list[str]) -> str:
     return ET.tostring(base, encoding="unicode", xml_declaration=True)
 
 
-def transcribe(images: list[tuple[str, bytes]], auto_rotate: bool = True) -> tuple[str, list[dict]]:
+def transcribe(images: list[tuple[str, bytes]], auto_rotate: bool = True,
+               max_pages: int | None = None) -> tuple[str, list[dict]]:
     """images = [(filename, bytes)] → (musicxml, controlli informativi)."""
-    pages: list[Image.Image] = []
-    for fn, data in images:
-        pages.extend(_decode(data, fn))
+    if max_pages is not None and sum(count_pages(d, fn) for fn, d in images) > max_pages:
+        raise OMRError("TOO_MANY_PAGES", f"massimo {max_pages} pagine per lavoro")
     info: list[dict] = []
     xmls = []
     with tempfile.TemporaryDirectory(prefix="omr_") as wd:
-        for i, img in enumerate(pages):
+        for i, img in enumerate(iter_pages(images)):
             if auto_rotate:
                 xml, deg = page_to_musicxml(img, wd, i)
             else:
                 xml, deg = _run_homr(img, wd, f"p{i}"), 0
                 if xml is None:
                     raise OMRError("NO_STAFF_FOUND", f"nessun pentagramma trovato nella pagina {i + 1}")
+            del img
             if deg:
                 info.append({"code": "ROTATED", "page": i + 1, "degrees": deg})
             xmls.append(xml)
+    if not xmls:
+        raise OMRError("INVALID_INPUT", "nessuna pagina nel lavoro")
     return (xmls[0] if len(xmls) == 1 else _merge(xmls)), info
