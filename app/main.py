@@ -83,7 +83,8 @@ async def _run(job: Job):
             job.result = {
                 "musicxmlUrl": f"/v1/jobs/{job.id}/musicxml",
                 "parts": q["parts"],
-                "quality": {"verdict": q["verdict"], "checks": info + q["checks"]},
+                "quality": {"verdict": "suspect" if any(c.get("code") == "PAGE_PART_MISMATCH" for c in info)
+                            else q["verdict"], "checks": info + q["checks"]},
             }
             if len(xml.encode()) <= INLINE_LIMIT:
                 job.result["musicxml"] = xml
@@ -116,7 +117,7 @@ async def lifespan(_app):
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.1.1", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.1.2", lifespan=lifespan)
 
 
 class BodyLimit:

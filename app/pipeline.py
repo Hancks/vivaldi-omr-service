@@ -248,4 +248,8 @@ def transcribe(images: list[tuple[str, bytes]], auto_rotate: bool = True,
             xmls.append(xml)
     if not xmls:
         raise OMRError("INVALID_INPUT", "nessuna pagina nel lavoro")
+    if len(xmls) > 1:
+        counts = [len(safe_fromstring(x).findall("part")) for x in xmls]
+        if len(set(counts)) > 1:   # le pagine non hanno le stesse parti: l'unione per indice può mescolarle
+            info.append({"code": "PAGE_PART_MISMATCH", "partsPerPage": counts})
     return (xmls[0] if len(xmls) == 1 else _merge(xmls)), info
