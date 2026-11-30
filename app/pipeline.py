@@ -35,6 +35,7 @@ warnings.simplefilter("error", Image.DecompressionBombWarning)
 _weights_ok = False  # per processo di lavoro
 _pool: cf.ProcessPoolExecutor | None = None
 _pool_lock = threading.Lock()
+_pdfium_lock = threading.Lock()  # PDFium NON è thread-safe: ogni uso (apri/conta/disegna/chiudi) passa da qui
 
 
 def _homr_page(path: str) -> str | None:
@@ -133,14 +134,15 @@ def count_pages(data: bytes, filename: str) -> int:
     if not _is_pdf(data, filename):
         return 1
     import pypdfium2 as pdfium  # dipendenza di homr
-    try:
-        pdf = pdfium.PdfDocument(data)
-    except Exception as e:  # noqa: BLE001
-        raise OMRError("INVALID_INPUT", f"PDF non leggibile: {filename}") from e
-    try:
-        return len(pdf)
-    finally:
-        pdf.close()
+    with _pdfium_lock:
+        try:
+            pdf = pdfium.PdfDocument(data)
+        except Exception as e:  # noqa: BLE001
+            raise OMRError("INVALID_INPUT", f"PDF non leggibile: {filename}") from e
+        try:
+            return len(pdf)
+        finally:
+            pdf.close()
 
 
 def _open_image(data: bytes, filename: str) -> Image.Image:
@@ -163,21 +165,26 @@ def _open_image(data: bytes, filename: str) -> Image.Image:
 
 def _iter_pdf(data: bytes, filename: str):
     import pypdfium2 as pdfium
+    with _pdfium_lock:
+        try:
+            pdf = pdfium.PdfDocument(data)
+        except Exception as e:  # noqa: BLE001
+            raise OMRError("INVALID_INPUT", f"PDF non leggibile: {filename}") from e
+        n = len(pdf)
     try:
-        pdf = pdfium.PdfDocument(data)
-    except Exception as e:  # noqa: BLE001
-        raise OMRError("INVALID_INPUT", f"PDF non leggibile: {filename}") from e
-    try:
-        for i in range(len(pdf)):
-            page = pdf[i]
-            w_pt, h_pt = page.get_size()
-            scale = PDF_DPI / 72
-            if w_pt * h_pt * scale * scale > MAX_PAGE_PIXELS:  # pagina enorme: riduci la risoluzione, non la memoria del server
-                scale = (MAX_PAGE_PIXELS / (w_pt * h_pt)) ** 0.5 * 0.999
-            yield page.render(scale=scale).to_pil().convert("RGB")  # una pagina alla volta
-            page.close()
+        for i in range(n):
+            with _pdfium_lock:  # il lock NON resta preso durante homr (il yield è fuori)
+                page = pdf[i]
+                w_pt, h_pt = page.get_size()
+                scale = PDF_DPI / 72
+                if w_pt * h_pt * scale * scale > MAX_PAGE_PIXELS:  # pagina enorme: riduci la risoluzione, non la memoria
+                    scale = (MAX_PAGE_PIXELS / (w_pt * h_pt)) ** 0.5 * 0.999
+                img = page.render(scale=scale).to_pil().convert("RGB")
+                page.close()
+            yield img  # una pagina alla volta
     finally:
-        pdf.close()
+        with _pdfium_lock:
+            pdf.close()
 
 
 def iter_pages(images: list[tuple[str, bytes]]):

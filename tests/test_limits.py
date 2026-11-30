@@ -160,3 +160,27 @@ def test_reset_non_fa_fallire_il_lavoro_innocente(pool_piccolo, tmp_path, monkey
         pipeline.run_in_pool(_workers.pid_then_hang, str(tmp_path / "pid"))  # timeout → reset del pool
     t.join(30)
     assert out.get("v") == "ok", out
+
+
+def test_corpo_chunked_oltre_tetto_413(monkeypatch):
+    """Senza Content-Length (invio a pezzi) il tetto vale lo stesso."""
+    def pezzi():
+        for _ in range(4):
+            yield b" " * (main.MAX_BODY_BYTES // 3)
+    with TestClient(main.app) as c:
+        r = c.post("/v1/jobs", headers={**AUTH, "Content-Type": "application/json"}, content=pezzi())
+    assert r.status_code == 413
+
+
+def test_pdf_in_parallelo_da_piu_thread():
+    """PDFium non è thread-safe: contare/disegnare PDF da più thread insieme non deve rompersi."""
+    from concurrent.futures import ThreadPoolExecutor
+    data = pdf(2)
+
+    def lavoro(_):
+        assert pipeline.count_pages(data, "a.pdf") == 2
+        return [p.size for p in pipeline.iter_pages([("a.pdf", data)])]
+
+    with ThreadPoolExecutor(8) as ex:
+        res = list(ex.map(lavoro, range(24)))
+    assert all(len(r) == 2 for r in res)

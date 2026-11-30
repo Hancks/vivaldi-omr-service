@@ -22,7 +22,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -116,22 +116,68 @@ async def lifespan(_app):
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.1.1", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def _body_limit(request: Request, call_next):
-    """Rifiuta un corpo troppo grande PRIMA di leggerlo (il limite dello schema scatta solo dopo averlo letto).
-    Il corpo senza Content-Length (chunked) è limitato da Caddy (request_body max_size)."""
-    cl = request.headers.get("content-length")
-    if cl is not None:
+class BodyLimit:
+    """Tetto al corpo della richiesta applicato DENTRO il servizio (non solo da Caddy):
+    - Content-Length oltre il tetto → 413 prima di leggere;
+    - corpo senza Content-Length (chunked) → i byte vengono contati man mano e si risponde 413 appena si supera."""
+
+    def __init__(self, app, limit: int):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        cl = dict(scope.get("headers") or []).get(b"content-length")
+        if cl is not None:
+            try:
+                too_big = int(cl) > self.limit
+            except ValueError:
+                return await JSONResponse({"detail": {"code": "INVALID_INPUT", "message": "Content-Length non valido"}},
+                                          400)(scope, receive, send)
+            if too_big:
+                return await self._413(scope, receive, send)
+        seen = 0
+        started = False
+        rejected = False
+
+        async def guarded_send(msg):
+            nonlocal started
+            if rejected:
+                return  # abbiamo già risposto 413: la risposta dell'app si scarta
+            if msg["type"] == "http.response.start":
+                started = True
+            await send(msg)
+
+        async def limited_receive():
+            nonlocal seen, rejected
+            if rejected:
+                return {"type": "http.disconnect"}
+            msg = await receive()
+            if msg["type"] == "http.request":
+                seen += len(msg.get("body", b""))
+                if seen > self.limit:
+                    # si risponde 413 SUBITO e all'app si dice che il cliente se n'è andato: smette di leggere
+                    if not started:
+                        await self._413(scope, receive, send)
+                    rejected = True
+                    return {"type": "http.disconnect"}
+            return msg
+
         try:
-            too_big = int(cl) > MAX_BODY_BYTES
-        except ValueError:
-            return JSONResponse({"detail": {"code": "INVALID_INPUT", "message": "Content-Length non valido"}}, 400)
-        if too_big:
-            return JSONResponse({"detail": {"code": "TOO_LARGE", "message": "richiesta troppo grande"}}, 413)
-    return await call_next(request)
+            await self.app(scope, limited_receive, guarded_send)
+        except Exception:
+            if not rejected:
+                raise
+
+    @staticmethod
+    async def _413(scope, receive, send):
+        await JSONResponse({"detail": {"code": "TOO_LARGE", "message": "richiesta troppo grande"}}, 413)(scope, receive, send)
+
+
+app.add_middleware(BodyLimit, limit=MAX_BODY_BYTES)
 
 
 class ImageIn(BaseModel):
