@@ -101,7 +101,8 @@ def run_in_pool(fn, arg):
         pool = _get_pool()
         try:
             fut = pool.submit(fn, arg)
-        except RuntimeError:  # pool appena chiuso da un altro lavoro
+        except RuntimeError:  # pool chiuso da un altro lavoro, o ROTTO (un processo inattivo morto, es. OOM)
+            _reset_pool(only=pool)   # senza, un pool rotto resterebbe in uso e ogni lavoro fallirebbe
             if attempt == 2:
                 raise OMRError("OMR_FAILED", "processo di lavoro non disponibile") from None
             continue

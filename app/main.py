@@ -55,6 +55,7 @@ class Job:
     result: dict | None = None
     error: dict | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: bool = False
 
 
 JOBS: dict[str, Job] = {}
@@ -75,6 +76,10 @@ def _auth(authorization: str = Header(default="")):
 
 async def _run(job: Job):
     async with _sem:
+        if job.cancelled:            # cancellato mentre era in coda: non occupa homr
+            job.images = None
+            job.done.set()
+            return
         job.status, job.started = "processing", time.time()
         try:
             xml, info = await asyncio.to_thread(pipeline.transcribe, job.images, job.auto_rotate, MAX_PAGES)
@@ -117,7 +122,7 @@ async def lifespan(_app):
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.1.2", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.1.3", lifespan=lifespan)
 
 
 class BodyLimit:
@@ -209,7 +214,7 @@ def _view(job: Job) -> dict:
 
 @app.post("/v1/jobs", status_code=202, dependencies=[Depends(_auth)])
 async def create_job(body: JobIn, response: Response):
-    pending = sum(1 for j in JOBS.values() if j.status in ("queued", "processing"))
+    pending = len(_TASKS)   # lavori davvero in coda/in corso (anche quelli cancellati ma ancora in homr)
     if pending >= MAX_QUEUE + MAX_PARALLEL:
         response.headers["Retry-After"] = "30"
         raise HTTPException(429, {"code": "BUSY", "message": "coda piena"}, headers={"Retry-After": "30"})
@@ -266,7 +271,11 @@ async def get_musicxml(job_id: str):
 
 @app.delete("/v1/jobs/{job_id}", status_code=204, dependencies=[Depends(_auth)])
 async def delete_job(job_id: str):
-    JOBS.pop(job_id, None)
+    job = JOBS.pop(job_id, None)
+    if job is not None:
+        job.cancelled = True         # se è ancora in coda non partirà; le immagini si liberano subito
+        if job.status == "queued":
+            job.images = None
     return Response(status_code=204)
 
 

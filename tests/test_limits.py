@@ -194,3 +194,18 @@ def test_pagine_con_parti_diverse_segnalate(monkeypatch):
     monkeypatch.setattr(pipeline, "page_to_musicxml", lambda img, wd, i: (next(seq), 0))
     _, info = pipeline.transcribe([("a.png", png()), ("b.png", png())])
     assert any(c["code"] == "PAGE_PART_MISMATCH" for c in info)
+
+
+def test_lavoro_cancellato_in_coda_non_parte(monkeypatch):
+    import asyncio
+    calls = []
+    monkeypatch.setattr(pipeline, "transcribe", lambda *a, **k: calls.append(1) or ("<x/>", []))
+
+    async def scenario():
+        main._sem = asyncio.Semaphore(1)
+        job = main.Job(id="omr_t", images=[("a.png", b"x")], auto_rotate=False)
+        job.cancelled = True
+        await main._run(job)
+        return job
+    job = asyncio.run(scenario())
+    assert calls == [] and job.images is None and job.done.is_set()
