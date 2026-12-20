@@ -81,6 +81,33 @@ def test_foto_di_lato_viene_ruotata(client):
     assert j["result"]["parts"][0]["measures"] == 27
 
 
+def test_foto_ipad_orizzontale_foglio_di_lato(client):
+    """Foto vera dall'app (2026-12-20): iPad tenuto in orizzontale sopra un foglio verticale → foglio di lato.
+    homr «trova righi» nelle stanghette e legge spazzatura: il vecchio ritento (solo su NO_STAFF) non scattava."""
+    _, j = run(client, "5_foto_ipad_orizzontale_simplesong.jpg")
+    assert j["status"] == "done", j
+    res = j["result"]
+    assert res["quality"]["verdict"] == "ok", res["quality"]
+    assert any(c["code"] == "ROTATED" for c in res["quality"]["checks"])
+    assert len(res["parts"]) == 4 and all(p["measures"] == 16 for p in res["parts"]), res["parts"]
+    assert res["musicxml"].count("<pitch>") > 250
+
+
+def test_orientamento_rilevato_sulle_foto():
+    from PIL import Image
+    from app import pipeline
+    dritte = ["1_pdf_pulito_oldcastle.png", "2_foto_buona_simplesong4voci.png", "3_foto_sporca_stillenacht.png"]
+    di_lato = ["4_foto_di_lato_gliangeli.jpg", "5_foto_ipad_orizzontale_simplesong.jpg"]
+    for n in dritte:
+        im = Image.open(os.path.join(FIX, n))
+        assert not pipeline.is_sideways(im), n
+        assert pipeline.is_sideways(im.rotate(90, expand=True)), n + " ruotata"
+    for n in di_lato:
+        im = Image.open(os.path.join(FIX, n))
+        assert pipeline.is_sideways(im), n
+        assert not pipeline.is_sideways(im.rotate(90, expand=True)), n + " raddrizzata"
+
+
 def test_foto_di_lato_senza_rotazione_fallisce(client):
     _, j = run(client, "4_foto_di_lato_gliangeli.jpg", autoRotate=False)
     assert j["status"] == "error" and j["error"]["code"] == "NO_STAFF_FOUND"

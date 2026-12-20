@@ -5,7 +5,8 @@
   accuratezza vs verità). Il titolo NON viene letto (OCR del titolo spento: a noi non serve e costa tempo).
   Ogni processo viene rinnovato dopo `OMR_TASKS_PER_WORKER` pagine (difesa contro perdite di memoria).
 - Orientamento EXIF applicato prima di tutto.
-- Se homr non trova righi, si riprova ruotando di 90° e 270° (una foto «di lato» altrimenti fallisce).
+- Foglio di lato (righi verticali, `is_sideways`) → si leggono le rotazioni 90°/270° in parallelo e si tiene la migliore.
+  Foglio dritto: se homr non trova righi, si riprova ruotando di 90° e 270°.
 - Più pagine → le battute delle pagine successive vengono accodate alle stesse parti e rinumerate.
 """
 from __future__ import annotations
@@ -203,13 +204,61 @@ def _run_homr(img: Image.Image, workdir: str, name: str) -> str | None:
     return run_in_pool(_homr_page, path)
 
 
+SIDEWAYS_RATIO = 1.5   # misurato 2026-12-20 su 10 foto/PDF (dritte e ruotate): margine sempre ≥ 3×
+
+
+def is_sideways(img: Image.Image) -> bool:
+    """Vero se i righi sono VERTICALI (foglio di lato, es. iPad tenuto in orizzontale sopra un foglio verticale).
+
+    Conta i bordi «lunghi» orizzontali e verticali (gradiente coerente per 25 pixel, su copia ≤1000 px): in uno spartito
+    dritto dominano quelli orizzontali (righi). Serve perché homr su un foglio di lato spesso NON fallisce: scambia le
+    stanghette per righi e legge spazzatura, quindi il ritento su «No staffs found» non basta."""
+    import numpy as np
+
+    g = img.convert("L")
+    g.thumbnail((1000, 1000))
+    a = np.asarray(g, dtype=np.float32) / 255
+    if a.shape[0] < 30 or a.shape[1] < 30:
+        return False
+    k, th = 25, 0.15 * 25
+    gy = np.abs(np.diff(a, axis=0))
+    gx = np.abs(np.diff(a, axis=1))
+    cy = np.cumsum(gy, axis=1)
+    cx = np.cumsum(gx, axis=0)
+    horiz = ((cy[:, k:] - cy[:, :-k]) > th).mean()
+    vert = ((cx[k:, :] - cx[:-k, :]) > th).mean()
+    return vert > SIDEWAYS_RATIO * horiz
+
+
+def _pitched_notes(xml: str) -> int:
+    return xml.count("<pitch>")
+
+
 def page_to_musicxml(img: Image.Image, workdir: str, idx: int) -> tuple[str, int]:
-    """Ritorna (musicxml, gradi di rotazione applicati)."""
-    for deg in (0, 90, 270):
-        cand = img if deg == 0 else img.rotate(deg, expand=True)
-        xml = _run_homr(cand, workdir, f"p{idx}_r{deg}")
-        if xml is not None:
+    """Ritorna (musicxml, gradi di rotazione applicati).
+
+    Foglio di lato → si leggono IN PARALLELO le due rotazioni (90°/270°: non si sa da che parte è girato) e si tiene la
+    lettura migliore: prima il verdetto `ok`, poi più note. Foglio dritto → 0°, e 90°/270° solo se homr non trova righi."""
+    from . import quality
+
+    if is_sideways(img):
+        cands = {deg: img.rotate(deg, expand=True) for deg in (90, 270)}
+        with cf.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = {deg: ex.submit(_run_homr, im, workdir, f"p{idx}_r{deg}") for deg, im in cands.items()}
+            results = {deg: f.result() for deg, f in futs.items()}
+        good = [(quality.check(x)["verdict"] == "ok", _pitched_notes(x), deg, x) for deg, x in results.items() if x]
+        if good:
+            _, _, deg, xml = max(good)
             return xml, deg
+        xml = _run_homr(img, workdir, f"p{idx}_r0")   # rilevazione sbagliata: ultima prova dritta
+        if xml is not None:
+            return xml, 0
+    else:
+        for deg in (0, 90, 270):
+            cand = img if deg == 0 else img.rotate(deg, expand=True)
+            xml = _run_homr(cand, workdir, f"p{idx}_r{deg}")
+            if xml is not None:
+                return xml, deg
     raise OMRError("NO_STAFF_FOUND", f"nessun pentagramma trovato nella pagina {idx + 1} (anche ruotandola)")
 
 

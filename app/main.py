@@ -122,7 +122,7 @@ async def lifespan(_app):
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.1.3", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.1.4", lifespan=lifespan)
 
 
 class BodyLimit:
