@@ -58,3 +58,24 @@ def test_parti_con_numero_di_battute_diverso():
 
 def test_nessuna_battuta():
     assert check(score([[]]))["checks"][0]["code"] == "NO_MEASURES"
+
+
+FWD = '<barline location="left"><repeat direction="forward"/></barline>'
+BWD = '<barline location="right"><repeat direction="backward"/></barline>'
+
+
+def test_levare_dopo_ritornello_completato_dalla_fine_del_ritornello():
+    # caso reale Minuetto (2026-12-23): battuta 1 vuota, levare di 1 quarto, ultima battuta di 2 quarti col ritornello
+    assert check(score([["", FWD + n(2), FULL, FULL, n(4) + BWD]]))["verdict"] == "ok"
+    # ritornello a metà brano: 2 quarti | 1 quarto
+    assert check(score([[FULL, FULL, n(4) + BWD, FWD + n(2), FULL, n(4)]]))["verdict"] == "ok"
+
+
+def test_battuta_corta_al_ritornello_ma_non_completata_resta_sospetta():
+    r = check(score([["", FWD + n(2), FULL, FULL, n(3) + BWD]]))
+    assert [c["bar"] for c in r["checks"]] == [2]
+
+
+def test_battuta_corta_lontana_dal_ritornello_resta_sospetta():
+    r = check(score([[FULL, FWD + FULL, n(2), FULL, n(4) + BWD]]))
+    assert [c["bar"] for c in r["checks"]] == [3]

@@ -7,11 +7,13 @@
 - Orientamento EXIF applicato prima di tutto.
 - Foglio di lato (righi verticali, `is_sideways`) → si leggono le rotazioni 90°/270° in parallelo e si tiene la migliore.
   Foglio dritto: se homr non trova righi, si riprova ruotando di 90° e 270°.
-- Più pagine → le battute delle pagine successive vengono accodate alle stesse parti e rinumerate.
+- Più pagine → le battute delle pagine successive vengono accodate alle stesse parti e rinumerate; nessuna parte si perde.
+- I righi si uniscono solo con segni veri (`staff_links`).
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
+import copy
 import io
 import multiprocessing as mp
 import os
@@ -44,6 +46,9 @@ def _homr_page(path: str) -> str | None:
     import homr.main as hm
     from homr.music_xml_generator import XmlGeneratorArguments
 
+    from . import staff_links
+
+    staff_links.install()
     global _weights_ok
     if not _weights_ok:  # modelli CPU (fp32): idempotente, scarica solo se mancano
         hm.download_weights(segnet_use_gpu=False, transformer_use_gpu=False, coreml_encoder=False)
@@ -234,21 +239,40 @@ def _pitched_notes(xml: str) -> int:
     return xml.count("<pitch>")
 
 
+def _reading_score(xml: str) -> tuple[bool, int, int]:
+    """Quanto è credibile una lettura: verdetto, regolarità, note. Le sole note ingannano: a testa in giù homr ne può
+    leggere di più (Glazunov p.2: 301 note con 24 battute storte, contro 298 con 4).
+    Regolarità = battute con la durata più comune meno le altre: vale anche quando il tempo è letto male e nessuna
+    battuta «torna» (Bozza p.4, sestine senza numero: dritta 33 uguali su 39, capovolta 21 su 34)."""
+    from collections import Counter
+
+    from . import quality
+
+    lengths: Counter = Counter()
+    for part in safe_fromstring(xml).findall("part"):
+        divisions = 1
+        for m in part.findall("measure"):
+            for d in m.findall("attributes/divisions"):
+                divisions = int(d.text or divisions)
+            lengths[quality._measure_length(m, divisions)] += 1
+    del lengths[0]
+    common = max(lengths.values(), default=0)
+    return quality.check(xml)["verdict"] == "ok", 2 * common - sum(lengths.values()), _pitched_notes(xml)
+
+
 def page_to_musicxml(img: Image.Image, workdir: str, idx: int) -> tuple[str, int]:
     """Ritorna (musicxml, gradi di rotazione applicati).
 
     Foglio di lato → si leggono IN PARALLELO le due rotazioni (90°/270°: non si sa da che parte è girato) e si tiene la
-    lettura migliore: prima il verdetto `ok`, poi più note. Foglio dritto → 0°, e 90°/270° solo se homr non trova righi."""
-    from . import quality
-
+    lettura migliore (`_reading_score`). Foglio dritto → 0°, e 90°/270° solo se homr non trova righi."""
     if is_sideways(img):
         cands = {deg: img.rotate(deg, expand=True) for deg in (90, 270)}
         with cf.ThreadPoolExecutor(max_workers=2) as ex:
             futs = {deg: ex.submit(_run_homr, im, workdir, f"p{idx}_r{deg}") for deg, im in cands.items()}
             results = {deg: f.result() for deg, f in futs.items()}
-        good = [(quality.check(x)["verdict"] == "ok", _pitched_notes(x), deg, x) for deg, x in results.items() if x]
+        good = [(_reading_score(x), deg, x) for deg, x in results.items() if x]
         if good:
-            _, _, deg, xml = max(good)
+            _, deg, xml = max(good)
             return xml, deg
         xml = _run_homr(img, workdir, f"p{idx}_r0")   # rilevazione sbagliata: ultima prova dritta
         if xml is not None:
@@ -262,18 +286,85 @@ def page_to_musicxml(img: Image.Image, workdir: str, idx: int) -> tuple[str, int
     raise OMRError("NO_STAFF_FOUND", f"nessun pentagramma trovato nella pagina {idx + 1} (anche ruotandola)")
 
 
+def _silent_measures(like: ET.Element) -> list[ET.Element]:
+    """Battute di pausa lunghe quanto quelle di `like` (parte che in quella pagina non c'è)."""
+    from .quality import _measure_length
+
+    out, divisions = [], 1
+    for i, src in enumerate(like.findall("measure")):
+        m = ET.Element("measure")
+        for at in src.findall("attributes"):
+            divisions = int(at.findtext("divisions") or divisions)
+            keep = [c for c in at if c.tag in ("divisions", "key", "time") or (i == 0 and c.tag == "clef")]
+            if keep:
+                new = ET.SubElement(m, "attributes")
+                for c in keep:
+                    new.append(copy.deepcopy(c))
+        n = ET.SubElement(m, "note")
+        ET.SubElement(n, "rest", {"measure": "yes"})
+        ET.SubElement(n, "duration").text = str(int(_measure_length(src, divisions) * divisions))
+        out.append(m)
+    return out
+
+
+def _mark_new_page(measure: ET.Element) -> None:
+    pr = measure.find("print")
+    if pr is None:
+        pr = ET.Element("print")
+        measure.insert(0, pr)
+    pr.set("new-page", "yes")
+
+
 def _merge(xmls: list[str]) -> str:
-    base = safe_fromstring(xmls[0])
-    base_parts = base.findall("part")
-    for x in xmls[1:]:
-        other = safe_fromstring(x).findall("part")
-        for i, p in enumerate(other):
-            if i < len(base_parts):
-                for m in p.findall("measure"):
-                    base_parts[i].append(m)
-    for p in base_parts:
+    """Accoda le pagine parte per parte. Nessuna parte si perde: se le pagine hanno un numero di parti diverso, chi manca
+    tace (battute di pausa) e il numero di parti di ogni pagina resta scritto nel file (`omr-parts-per-page`), così l'app
+    può raggruppare i righi. L'inizio di ogni pagina è segnato con <print new-page="yes"/>."""
+    roots = [safe_fromstring(x) for x in xmls]
+    pages = [r.findall("part") for r in roots]
+    counts = [len(p) for p in pages]
+    total = max(counts)
+    base = roots[0]
+    plist = base.find("part-list")
+    while len(base.findall("part")) < total:
+        i = len(base.findall("part"))
+        src = next(k for k, c in enumerate(counts) if c > i)
+        names = roots[src].findall("part-list/score-part")
+        sp = copy.deepcopy(names[i]) if i < len(names) else ET.Element("score-part", {"id": "P"})
+        pid = f"P{i + 1}"
+        if any(p.get("id") == pid for p in base.findall("part")):
+            pid = f"P{i + 1}x"
+        old = sp.get("id") or ""
+        for el in sp.iter():
+            if (el.get("id") or "").startswith(old):
+                el.set("id", pid + el.get("id")[len(old):])
+        if plist is not None:
+            plist.append(sp)
+        new = ET.SubElement(base, "part", {"id": pid})
+        for m in _silent_measures(pages[0][0]) if pages[0] else []:
+            new.append(m)
+    out = base.findall("part")
+    for page in pages[1:]:
+        if not page:
+            continue
+        for i, dst in enumerate(out):
+            measures = page[i].findall("measure") if i < len(page) else _silent_measures(page[0])
+            if measures:
+                _mark_new_page(measures[0])
+            for m in measures:
+                dst.append(m)
+    for p in out:
         for n, m in enumerate(p.findall("measure"), 1):
             m.set("number", str(n))
+    if len(set(counts)) > 1:
+        ident = base.find("identification")
+        if ident is None:
+            ident = ET.Element("identification")
+            after = [k for k, c in enumerate(base) if c.tag in ("work", "movement-number", "movement-title")]
+            base.insert(max(after, default=-1) + 1, ident)
+        misc = ident.find("miscellaneous")
+        if misc is None:
+            misc = ET.SubElement(ident, "miscellaneous")
+        ET.SubElement(misc, "miscellaneous-field", {"name": "omr-parts-per-page"}).text = ",".join(map(str, counts))
     return ET.tostring(base, encoding="unicode", xml_declaration=True)
 
 

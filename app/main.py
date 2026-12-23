@@ -122,7 +122,7 @@ async def lifespan(_app):
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.1.4", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.1.5", lifespan=lifespan)
 
 
 class BodyLimit:
@@ -287,5 +287,5 @@ async def healthz():
 
 @app.get("/source")
 async def source():
-    return {"license": "homr è AGPL-3.0; questo servizio lo usa senza modifiche",
+    return {"license": "homr è AGPL-3.0; questo servizio non ne modifica i file; a runtime filtra l'unione dei righi (app/staff_links.py)",
             "source": SOURCE_URL or "da pubblicare (vedi README)", "homr": "https://github.com/liebharc/homr"}

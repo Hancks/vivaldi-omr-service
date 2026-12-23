@@ -4,6 +4,7 @@ Servono al chiamante per decidere se chiedere una seconda lettura con un altro m
 Controlli v1:
 - BAR_DURATION_MISMATCH: una battuta interna non dura quanto dice il tempo (es. 3/4 → 3 quarti).
   La prima e l'ultima battuta di ogni parte sono escluse (anacrusi / battuta finale incompleta sono normali).
+  Attorno ai ritornelli due battute corte che si completano a vicenda (levare + fine) sono normali.
 - PART_MEASURE_COUNT_MISMATCH: le parti non hanno tutte lo stesso numero di battute.
 - NO_MEASURES: nessuna battuta letta.
 """
@@ -38,6 +39,21 @@ def _measure_length(measure: ET.Element, divisions: int) -> Fraction:
     return longest
 
 
+def _repeats(measure: ET.Element) -> set[str]:
+    return {r.get("direction") or "" for r in measure.iter("repeat")}
+
+
+def _completed_by_repeat(short: dict[int, tuple[Fraction, Fraction]], measures: list[ET.Element]) -> set[int]:
+    """Battute corte che si completano: inizio di una sezione (levare) + fine della stessa col ritornello."""
+    marks = [_repeats(m) for m in measures]
+    last = len(measures) - 1
+    starts = [i for i in short if i == 0 or "forward" in marks[i] or "backward" in marks[i - 1]]
+    ends = [i for i in short if i == last or "backward" in marks[i]]
+    # «a cavallo» del segno (fine | levare) oppure levare … fine della stessa sezione; almeno un ritornello in mezzo
+    return {i for s in starts for e in ends if s != e and (marks[s] | marks[e])
+            and short[s][0] + short[e][0] == short[s][1] == short[e][1] for i in (s, e)}
+
+
 def check(musicxml: str | bytes) -> dict:
     root = safe_fromstring(musicxml)
     parts = root.findall("part")
@@ -48,6 +64,8 @@ def check(musicxml: str | bytes) -> dict:
         counts.append(len(measures))
         divisions = 1
         expected: Fraction | None = None
+        short: dict[int, tuple[Fraction, Fraction]] = {}
+        wrong: list[tuple[int, Fraction, Fraction]] = []
         for mi, m in enumerate(measures):
             for attrs in m.findall("attributes"):
                 d = attrs.findtext("divisions")
@@ -59,12 +77,16 @@ def check(musicxml: str | bytes) -> dict:
                         expected = Fraction(int(t.findtext("beats")) * 4, int(t.findtext("beat-type")))
                     except ValueError:  # tempi composti tipo "3+2": non controllati in v1
                         expected = None
-            if mi == 0 or mi == len(measures) - 1 or expected is None:
+            if expected is None:
                 continue
             found = _measure_length(m, divisions)
-            if found != expected:
-                checks.append({"code": "BAR_DURATION_MISMATCH", "part": pi, "bar": mi + 1,
-                               "expected": float(expected), "found": float(found)})
+            if 0 < found < expected:
+                short[mi] = (found, expected)
+            if found != expected and 0 < mi < len(measures) - 1:
+                wrong.append((mi, expected, found))
+        fine = _completed_by_repeat(short, measures)
+        checks += [{"code": "BAR_DURATION_MISMATCH", "part": pi, "bar": mi + 1, "expected": float(e), "found": float(f)}
+                   for mi, e, f in wrong if mi not in fine]
     if not parts or sum(counts) == 0:
         checks.append({"code": "NO_MEASURES"})
     if len(set(counts)) > 1:

@@ -1,4 +1,4 @@
-# omr-homr v1 — homr (AGPL-3.0, senza modifiche) dietro un'API FastAPI. CPU-only, x86_64 o arm64.
+# omr-homr v1 — homr (AGPL-3.0, file intatti; filtro a runtime in app/staff_links.py) dietro un'API FastAPI. CPU-only, x86_64 o arm64.
 FROM python:3.12-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends libglib2.0-0 libgl1 \
     && rm -rf /var/lib/apt/lists/*

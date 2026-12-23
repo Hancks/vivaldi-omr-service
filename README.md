@@ -1,7 +1,7 @@
 # omr-homr — servizio OMR della suite VivaldiStudio
 
 Foto o PDF di uno spartito → **MusicXML**, con un **giudizio di qualità** (`ok` / `suspect`) che dice al chiamante quando la lettura è dubbia.
-Motore: [homr](https://github.com/liebharc/homr) 0.7.1 (**AGPL-3.0**, usato senza modifiche). Questo servizio è distribuito con la stessa licenza (AGPL-3.0).
+Motore: [homr](https://github.com/liebharc/homr) 0.7.1 (**AGPL-3.0**; i suoi file non sono modificati, ma a runtime `app/staff_links.py` filtra l'unione dei righi). Questo servizio è distribuito con la stessa licenza (AGPL-3.0).
 
 ## API v1 (JSON, `Authorization: Bearer <OMR_API_KEY>`, descrizione OpenAPI su `/openapi.json`)
 
