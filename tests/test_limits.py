@@ -191,7 +191,7 @@ def test_pagine_con_parti_diverse_segnalate(monkeypatch):
     two = ('<score-partwise><part-list/><part id="P1"><measure number="1"/></part>'
            '<part id="P2"><measure number="1"/></part></score-partwise>')
     seq = iter([one, two])
-    monkeypatch.setattr(pipeline, "page_to_musicxml", lambda img, wd, i: (next(seq), 0))
+    monkeypatch.setattr(pipeline, "page_to_musicxml", lambda img, wd, i, bar_length=None: (next(seq), 0))
     _, info = pipeline.transcribe([("a.png", png()), ("b.png", png())])
     assert any(c["code"] == "PAGE_PART_MISMATCH" for c in info)
 

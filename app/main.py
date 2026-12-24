@@ -26,7 +26,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import pipeline, quality
+from . import photo, pipeline, quality
 
 API_KEY = os.environ.get("OMR_API_KEY", "")
 ALLOW_NO_AUTH = os.environ.get("OMR_ALLOW_NO_AUTH") == "1"
@@ -61,6 +61,7 @@ class Job:
 JOBS: dict[str, Job] = {}
 _TASKS: set[asyncio.Task] = set()  # riferimenti forti: asyncio tiene solo riferimenti deboli ai task
 _sem: asyncio.Semaphore
+_check_sem: asyncio.Semaphore
 MAX_JOB_BYTES = 40 * 1024 * 1024  # tetto per lavoro: 20 lavori in coda restano < ~1 GB di immagini
 MAX_B64_CHARS = (MAX_FILE_BYTES + 2) // 3 * 4  # base64 di un file da 15 MB
 MAX_BODY_BYTES = MAX_JOB_BYTES * 4 // 3 + 1024 * 1024  # base64 di un lavoro da 40 MB + JSON
@@ -114,15 +115,16 @@ async def _janitor():
 
 @asynccontextmanager
 async def lifespan(_app):
-    global _sem
+    global _sem, _check_sem
     _sem = asyncio.Semaphore(MAX_PARALLEL)
+    _check_sem = asyncio.Semaphore(1)
     t = asyncio.create_task(_janitor())
     yield
     t.cancel()
     pipeline._reset_pool()  # chiude i processi di lavoro di homr
 
 
-app = FastAPI(title="omr-homr", version="1.1.5", lifespan=lifespan)
+app = FastAPI(title="omr-homr", version="1.2.0", lifespan=lifespan)
 
 
 class BodyLimit:
@@ -218,17 +220,7 @@ async def create_job(body: JobIn, response: Response):
     if pending >= MAX_QUEUE + MAX_PARALLEL:
         response.headers["Retry-After"] = "30"
         raise HTTPException(429, {"code": "BUSY", "message": "coda piena"}, headers={"Retry-After": "30"})
-    imgs = []
-    for im in body.images:
-        try:
-            data = base64.b64decode(im.data_b64, validate=True)
-        except (binascii.Error, ValueError):
-            raise HTTPException(400, {"code": "INVALID_INPUT", "message": f"base64 non valido: {im.filename}"})
-        if len(data) > MAX_FILE_BYTES:
-            raise HTTPException(413, {"code": "TOO_LARGE", "message": f"{im.filename} supera 15 MB"})
-        imgs.append((im.filename, data))
-    if sum(len(d) for _, d in imgs) > MAX_JOB_BYTES:
-        raise HTTPException(413, {"code": "TOO_LARGE", "message": "il lavoro supera 40 MB in totale"})
+    imgs = _decode(body)
     try:
         pages = sum([await asyncio.to_thread(pipeline.count_pages, d, fn) for fn, d in imgs])
     except pipeline.OMRError as e:
@@ -241,6 +233,40 @@ async def create_job(body: JobIn, response: Response):
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
     return {"jobId": job.id, "status": job.status}
+
+
+def _check_photo(name: str, data: bytes) -> list[dict]:
+    if data[:5] == b"%PDF-":
+        return []                      # un PDF non è una foto
+    return photo.check(pipeline._open_image(data, name))
+
+
+@app.post("/v1/photo-check", dependencies=[Depends(_auth)])
+async def photo_check(body: JobIn):
+    """Cosa può rovinare la lettura, pagina per pagina. Non legge la musica e non blocca nulla: decide l'utente."""
+    pages = []
+    async with _check_sem:
+        for name, data in _decode(body):
+            try:
+                pages.append({"issues": await asyncio.to_thread(_check_photo, name, data)})
+            except pipeline.OMRError as e:
+                raise HTTPException(400, {"code": e.code, "message": str(e)})
+    return {"pages": pages}
+
+
+def _decode(body: JobIn) -> list[tuple[str, bytes]]:
+    imgs = []
+    for im in body.images:
+        try:
+            data = base64.b64decode(im.data_b64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(400, {"code": "INVALID_INPUT", "message": f"base64 non valido: {im.filename}"})
+        if len(data) > MAX_FILE_BYTES:
+            raise HTTPException(413, {"code": "TOO_LARGE", "message": f"{im.filename} supera 15 MB"})
+        imgs.append((im.filename, data))
+    if sum(len(d) for _, d in imgs) > MAX_JOB_BYTES:
+        raise HTTPException(413, {"code": "TOO_LARGE", "message": "il lavoro supera 40 MB in totale"})
+    return imgs
 
 
 def _get(job_id: str) -> Job:

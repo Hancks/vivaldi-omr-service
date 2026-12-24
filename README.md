@@ -8,6 +8,7 @@ Motore: [homr](https://github.com/liebharc/homr) 0.7.1 (**AGPL-3.0**; i suoi fil
 | Metodo | Percorso | Cosa fa |
 |---|---|---|
 | `POST` | `/v1/jobs` | `{"images":[{"filename","data_b64"}], "options":{"autoRotate":true}}` (**massimo 3 pagine** per lavoro, contando le pagine dei PDF · ≤15 MB per file · ≤40 MB per lavoro · ≤40 MP per pagina) → `202 {jobId, status}` · `413 TOO_MANY_PAGES` / `413 TOO_LARGE` · `429 BUSY` + `Retry-After` se la coda è piena |
+| `POST` | `/v1/photo-check` | stesso corpo di `/v1/jobs` → `200 {pages:[{issues:[{code, side?, staves?}]}]}`: `EDGE`, `SHADOW`, `OTHER_SHEET`, `BLURRED`. Non legge la musica e non blocca nulla |
 | `GET` | `/v1/jobs/{id}?wait=25` | stato `queued/processing/done/error`; attesa fino a 25 s. Con `done`: `result.parts`, `result.quality {verdict, checks}`, `result.musicxml` (inline se ≤1 MB), `result.musicxmlUrl`, `timingsMs` |
 | `GET` | `/v1/jobs/{id}/musicxml` | il file MusicXML |
 | `DELETE` | `/v1/jobs/{id}` | cancella subito immagini e risultato |

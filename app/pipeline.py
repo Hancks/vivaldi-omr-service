@@ -8,6 +8,7 @@
 - Foglio di lato (righi verticali, `is_sideways`) → si leggono le rotazioni 90°/270° in parallelo e si tiene la migliore.
   Foglio dritto: se homr non trova righi, si riprova ruotando di 90° e 270°.
 - Più pagine → le battute delle pagine successive vengono accodate alle stesse parti e rinumerate; nessuna parte si perde.
+- Ogni pagina si legge DUE volte, com'è e con lo sfondo corretto, e si confronta (`second_read`).
 - I righi si uniscono solo con segni veri (`staff_links`).
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ import copy
 import io
 import multiprocessing as mp
 import os
+import sys
 import tempfile
 import threading
 import warnings
@@ -24,6 +26,8 @@ import xml.etree.ElementTree as ET  # solo per serializzare
 
 from defusedxml.ElementTree import fromstring as safe_fromstring
 from PIL import Image, ImageOps
+
+from . import repeats, rhythm, second_read
 
 PAGE_TIMEOUT_S = int(os.environ.get("OMR_PAGE_TIMEOUT_S", "180"))
 WORKERS = int(os.environ.get("OMR_MAX_PARALLEL", "2"))
@@ -41,7 +45,7 @@ _pool_lock = threading.Lock()
 _pdfium_lock = threading.Lock()  # PDFium NON è thread-safe: ogni uso (apri/conta/disegna/chiudi) passa da qui
 
 
-def _homr_page(path: str) -> str | None:
+def _homr_page(path: str, bar_length: str | None = None) -> str | None:
     """Eseguito DENTRO un processo di lavoro: homr in-process (modelli caricati una volta per processo)."""
     import homr.main as hm
     from homr.music_xml_generator import XmlGeneratorArguments
@@ -49,6 +53,8 @@ def _homr_page(path: str) -> str | None:
     from . import staff_links
 
     staff_links.install()
+    rhythm.install()
+    rhythm.begin(bar_length)
     global _weights_ok
     if not _weights_ok:  # modelli CPU (fp32): idempotente, scarica solo se mancano
         hm.download_weights(segnet_use_gpu=False, transformer_use_gpu=False, coreml_encoder=False)
@@ -63,7 +69,19 @@ def _homr_page(path: str) -> str | None:
             return None
         raise RuntimeError(f"{type(e).__name__}: {e}"[:500]) from None
     out = path.rsplit(".", 1)[0] + ".musicxml"
-    return open(out, encoding="utf-8").read() if os.path.exists(out) else None
+    if not os.path.exists(out):
+        return None
+    xml = open(out, encoding="utf-8").read()
+    found = rhythm.result()
+    root = safe_fromstring(xml)
+    repeats.tidy(root)
+    if found is None and not rhythm.new_time():
+        return ET.tostring(root, encoding="unicode", xml_declaration=True)
+    if found is None:       # tempo nuovo non esaminato: «0» = non passare alla pagina dopo quello vecchio
+        rhythm.write_marks(root, [], "0", examined=False)
+    else:
+        rhythm.write_marks(root, rhythm.long_measures(root, found["longer"]), found["length"])
+    return ET.tostring(root, encoding="unicode", xml_declaration=True)
 
 
 def _get_pool() -> cf.ProcessPoolExecutor:
@@ -96,8 +114,8 @@ def _reset_pool(only: cf.ProcessPoolExecutor | None = None) -> None:
         p.join(timeout=5)
 
 
-def run_in_pool(fn, arg):
-    """Esegue fn(arg) in un processo di lavoro.
+def run_in_pool(fn, *args):
+    """Esegue fn(*args) in un processo di lavoro.
 
     - Oltre PAGE_TIMEOUT_S → il pool viene resettato (processi uccisi) e il lavoro fallisce con TIMEOUT.
     - Se il pool viene buttato via per colpa di un ALTRO lavoro (o un processo muore), si riprova UNA volta
@@ -106,7 +124,7 @@ def run_in_pool(fn, arg):
     for attempt in (1, 2):
         pool = _get_pool()
         try:
-            fut = pool.submit(fn, arg)
+            fut = pool.submit(fn, *args)
         except RuntimeError:  # pool chiuso da un altro lavoro, o ROTTO (un processo inattivo morto, es. OOM)
             _reset_pool(only=pool)   # senza, un pool rotto resterebbe in uso e ogni lavoro fallirebbe
             if attempt == 2:
@@ -203,10 +221,38 @@ def iter_pages(images: list[tuple[str, bytes]]):
             yield _open_image(data, fn)
 
 
-def _run_homr(img: Image.Image, workdir: str, name: str) -> str | None:
+def _run_homr(img: Image.Image, workdir: str, name: str, bar_length: str | None = None) -> str | None:
     path = os.path.join(workdir, f"{name}.png")
     img.save(path)
-    return run_in_pool(_homr_page, path)
+    return run_in_pool(_homr_page, path, bar_length)
+
+
+def _second_reading(img: Image.Image, workdir: str, name: str, bar_length: str | None) -> str | None:
+    """Lettura della foto corretta. È un controllo in più: se fallisce vale la prima lettura (e lo si scrive)."""
+    try:
+        return _run_homr(second_read.clean(img), workdir, f"{name}_b", bar_length)
+    except Exception as e:  # noqa: BLE001
+        print(f"seconda lettura non riuscita: {type(e).__name__}: {e}", file=sys.stderr)
+        return None
+
+
+def _confirmed(first: str, second: str | None) -> str:
+    try:
+        if second:
+            return second_read.compare(first, second).xml
+    except Exception as e:  # noqa: BLE001
+        print(f"confronto non riuscito: {type(e).__name__}: {e}", file=sys.stderr)
+    root = safe_fromstring(first)
+    rhythm.set_field(root, second_read.READINGS_FIELD, "single")
+    return ET.tostring(root, encoding="unicode", xml_declaration=True)
+
+
+def _read_twice(img: Image.Image, workdir: str, name: str, bar_length: str | None) -> str | None:
+    """Le due letture in parallelo, già confrontate. None = nessun rigo nella foto com'è."""
+    with cf.ThreadPoolExecutor(max_workers=2) as ex:
+        second = ex.submit(_second_reading, img, workdir, name, bar_length)
+        first = _run_homr(img, workdir, name, bar_length)
+        return _confirmed(first, second.result()) if first is not None else None
 
 
 SIDEWAYS_RATIO = 1.5   # misurato 2026-12-20 su 10 foto/PDF (dritte e ruotate): margine sempre ≥ 3×
@@ -260,7 +306,7 @@ def _reading_score(xml: str) -> tuple[bool, int, int]:
     return quality.check(xml)["verdict"] == "ok", 2 * common - sum(lengths.values()), _pitched_notes(xml)
 
 
-def page_to_musicxml(img: Image.Image, workdir: str, idx: int) -> tuple[str, int]:
+def page_to_musicxml(img: Image.Image, workdir: str, idx: int, bar_length: str | None = None) -> tuple[str, int]:
     """Ritorna (musicxml, gradi di rotazione applicati).
 
     Foglio di lato → si leggono IN PARALLELO le due rotazioni (90°/270°: non si sa da che parte è girato) e si tiene la
@@ -268,19 +314,19 @@ def page_to_musicxml(img: Image.Image, workdir: str, idx: int) -> tuple[str, int
     if is_sideways(img):
         cands = {deg: img.rotate(deg, expand=True) for deg in (90, 270)}
         with cf.ThreadPoolExecutor(max_workers=2) as ex:
-            futs = {deg: ex.submit(_run_homr, im, workdir, f"p{idx}_r{deg}") for deg, im in cands.items()}
+            futs = {deg: ex.submit(_run_homr, im, workdir, f"p{idx}_r{deg}", bar_length) for deg, im in cands.items()}
             results = {deg: f.result() for deg, f in futs.items()}
         good = [(_reading_score(x), deg, x) for deg, x in results.items() if x]
         if good:
             _, deg, xml = max(good)
-            return xml, deg
-        xml = _run_homr(img, workdir, f"p{idx}_r0")   # rilevazione sbagliata: ultima prova dritta
+            return _confirmed(xml, _second_reading(cands[deg], workdir, f"p{idx}_r{deg}", bar_length)), deg
+        xml = _read_twice(img, workdir, f"p{idx}_r0", bar_length)   # rilevazione sbagliata: ultima prova dritta
         if xml is not None:
             return xml, 0
     else:
         for deg in (0, 90, 270):
             cand = img if deg == 0 else img.rotate(deg, expand=True)
-            xml = _run_homr(cand, workdir, f"p{idx}_r{deg}")
+            xml = _read_twice(cand, workdir, f"p{idx}_r{deg}", bar_length)
             if xml is not None:
                 return xml, deg
     raise OMRError("NO_STAFF_FOUND", f"nessun pentagramma trovato nella pagina {idx + 1} (anche ruotandola)")
@@ -320,6 +366,7 @@ def _merge(xmls: list[str]) -> str:
     tace (battute di pausa) e il numero di parti di ogni pagina resta scritto nel file (`omr-parts-per-page`), così l'app
     può raggruppare i righi. L'inizio di ogni pagina è segnato con <print new-page="yes"/>."""
     roots = [safe_fromstring(x) for x in xmls]
+    marks = [rhythm.read_marks(r) for r in roots]
     pages = [r.findall("part") for r in roots]
     counts = [len(p) for p in pages]
     total = max(counts)
@@ -355,6 +402,11 @@ def _merge(xmls: list[str]) -> str:
     for p in out:
         for n, m in enumerate(p.findall("measure"), 1):
             m.set("number", str(n))
+    # le battute più lunghe si rinumerano; «ritmo già esaminato» vale solo se lo è stato su tutte le pagine
+    if any(m.examined for m in marks):
+        rhythm.write_marks(base, None, None, examined=all(m.examined for m in marks))
+    said = {rhythm.read_field(r, second_read.READINGS_FIELD) for r in roots}      # basta una pagina
+    rhythm.set_field(base, second_read.READINGS_FIELD, "disagree" if "disagree" in said else "single" if "single" in said else None)
     if len(set(counts)) > 1:
         ident = base.find("identification")
         if ident is None:
@@ -375,18 +427,21 @@ def transcribe(images: list[tuple[str, bytes]], auto_rotate: bool = True,
         raise OMRError("TOO_MANY_PAGES", f"massimo {max_pages} pagine per lavoro")
     info: list[dict] = []
     xmls = []
+    bar_length: str | None = None
     with tempfile.TemporaryDirectory(prefix="omr_") as wd:
         for i, img in enumerate(iter_pages(images)):
             if auto_rotate:
-                xml, deg = page_to_musicxml(img, wd, i)
+                xml, deg = page_to_musicxml(img, wd, i, bar_length)
             else:
-                xml, deg = _run_homr(img, wd, f"p{i}"), 0
+                xml, deg = _read_twice(img, wd, f"p{i}", bar_length), 0
                 if xml is None:
                     raise OMRError("NO_STAFF_FOUND", f"nessun pentagramma trovato nella pagina {i + 1}")
             del img
             if deg:
                 info.append({"code": "ROTATED", "page": i + 1, "degrees": deg})
             xmls.append(xml)
+            length = rhythm.read_marks(safe_fromstring(xml)).length      # vale per la pagina dopo, se non scrive il tempo
+            bar_length = None if length == "0" else length or bar_length
     if not xmls:
         raise OMRError("INVALID_INPUT", "nessuna pagina nel lavoro")
     if len(xmls) > 1:

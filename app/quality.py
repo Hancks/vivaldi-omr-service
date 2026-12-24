@@ -6,6 +6,9 @@ Controlli v1:
   La prima e l'ultima battuta di ogni parte sono escluse (anacrusi / battuta finale incompleta sono normali).
   Attorno ai ritornelli due battute corte che si completano a vicenda (levare + fine) sono normali.
 - PART_MEASURE_COUNT_MISMATCH: le parti non hanno tutte lo stesso numero di battute.
+- IRREGULAR_BAR: battuta con un gruppo in più, provato dalle travature (`rhythm`): informazione, non rende sospetti.
+- READINGS_DIFFER: battuta letta in due modi nelle due letture della foto (`second_read`): da confrontare col foglio.
+- READINGS_DISAGREE: le due letture della pagina non si somigliano. SINGLE_READING: la seconda non è riuscita (informazione).
 - NO_MEASURES: nessuna battuta letta.
 """
 from __future__ import annotations
@@ -14,6 +17,9 @@ import xml.etree.ElementTree as ET  # solo per i tipi
 from fractions import Fraction
 
 from defusedxml.ElementTree import fromstring as safe_fromstring
+
+from .rhythm import read_field, read_marks
+from .second_read import READINGS_FIELD, is_doubtful
 
 
 def _measure_length(measure: ET.Element, divisions: int) -> Fraction:
@@ -56,6 +62,7 @@ def _completed_by_repeat(short: dict[int, tuple[Fraction, Fraction]], measures: 
 
 def check(musicxml: str | bytes) -> dict:
     root = safe_fromstring(musicxml)
+    irregular = set(read_marks(root).longer)      # più lunghe del tempo ma lette bene: un gruppo in più sul foglio
     parts = root.findall("part")
     checks: list[dict] = []
     counts = []
@@ -86,14 +93,20 @@ def check(musicxml: str | bytes) -> dict:
                 wrong.append((mi, expected, found))
         fine = _completed_by_repeat(short, measures)
         checks += [{"code": "BAR_DURATION_MISMATCH", "part": pi, "bar": mi + 1, "expected": float(e), "found": float(f)}
-                   for mi, e, f in wrong if mi not in fine]
+                   for mi, e, f in wrong if mi not in fine and mi + 1 not in irregular]
+    doubtful = sorted({n for p in parts for n, m in enumerate(p.findall("measure"), 1) if is_doubtful(m)})
+    checks += [{"code": "READINGS_DIFFER", "bar": n} for n in doubtful]
+    readings = read_field(root, READINGS_FIELD)
+    if readings == "disagree":
+        checks.append({"code": "READINGS_DISAGREE"})
     if not parts or sum(counts) == 0:
         checks.append({"code": "NO_MEASURES"})
     if len(set(counts)) > 1:
         checks.append({"code": "PART_MEASURE_COUNT_MISMATCH", "counts": counts})
     return {
         "verdict": "suspect" if checks else "ok",
-        "checks": checks,
+        "checks": checks + [{"code": "IRREGULAR_BAR", "bar": n} for n in sorted(irregular)]   # solo informazione
+        + ([{"code": "SINGLE_READING"}] if readings == "single" else []),
         "parts": [{"index": i, "name": (root.findtext(f"part-list/score-part[@id='{p.get('id')}']/part-name") or ""),
                    "measures": c} for i, (p, c) in enumerate(zip(parts, counts))],
     }
